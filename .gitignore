@@ -1,0 +1,9 @@
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+test-results/
+playwright-report/
+judge-report.json
+tmp/*-report.json
+*-report.json

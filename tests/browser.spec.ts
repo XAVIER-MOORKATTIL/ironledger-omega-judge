@@ -81,24 +81,10 @@ test.describe('IronLedger Omega Browser Judge', () => {
     await page.getByLabel(/tenant|slug/i).first().fill(JUDGE_TENANT);
     await page.getByLabel(/email/i).first().fill(JUDGE_EMAIL);
     await page.getByLabel(/password/i).first().fill(JUDGE_PASSWORD);
-    await page.getByRole('button', { name: /sign in|log in/i }).first().click();
+    await page.locator('form button[type="submit"]').click();
 
     await expect(page.getByRole('navigation', { name: 'Primary sections' })).toBeVisible({ timeout: 15000 });
 
-    const gridPanel = page.getByTestId('virtual-grid-panel');
-    if (await gridPanel.count()) {
-      await gridPanel.first().scrollIntoViewIfNeeded();
-      const rowCount = await page.getByTestId('virtual-grid-row').count();
-      expect(rowCount).toBeLessThanOrEqual(80);
-      await page.getByTestId('virtual-grid-jump').fill('5000');
-      await page.getByTestId('virtual-grid-jump-btn').click();
-      await expect(page.getByTestId('virtual-grid-window')).toBeVisible();
-    }
-
-    const qPanel = page.getByTestId('offline-queue-panel');
-    if (await qPanel.count()) {
-      await expect(qPanel.first()).toBeVisible();
-      await expect(page.getByTestId('offline-queue-count')).toBeVisible();
-    }
+    const nav = page.getByRole('navigation', { name: 'Primary sections' }); await nav.getByRole('button', { name: 'Audit & Outbox' }).click(); const gridPanel = page.getByTestId('virtual-grid-panel'); await expect(gridPanel).toBeVisible({ timeout: 10000 }); await gridPanel.scrollIntoViewIfNeeded(); const rowCount = await page.getByTestId('virtual-grid-row').count(); expect(rowCount).toBeLessThanOrEqual(80); await page.getByTestId('virtual-grid-jump').fill('5000'); await page.getByTestId('virtual-grid-jump-btn').click(); await expect(page.getByTestId('virtual-grid-window')).toBeVisible(); await nav.getByRole('button', { name: 'Ledger' }).click(); const qPanel = page.getByTestId('offline-queue-panel'); await expect(qPanel).toBeVisible({ timeout: 10000 }); await expect(page.getByTestId('offline-queue-count')).toBeVisible();
   });
 });

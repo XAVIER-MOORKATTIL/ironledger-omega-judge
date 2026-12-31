@@ -154,6 +154,9 @@ jobs:
         working-directory: judge
         env:
           TARGET_URL: ${{ inputs.target_url }}
+          JUDGE_EMAIL: ${{ secrets.JUDGE_EMAIL }}
+          JUDGE_PASSWORD: ${{ secrets.JUDGE_PASSWORD }}
+          JUDGE_TENANT: ${{ secrets.JUDGE_TENANT }}
         run: |
           npx playwright test tests/browser.spec.ts --workers=2 --reporter=list
 

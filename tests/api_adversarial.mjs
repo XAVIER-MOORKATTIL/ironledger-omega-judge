@@ -97,7 +97,7 @@ try {
   const cookieLines = tenantA.lastSetCookie.join(' | ');
   const cookieFlagsOk = tenantA.lastSetCookie.length > 0
     && /HttpOnly/i.test(cookieLines)
-    && /SameSite=(Strict|Lax)/i.test(cookieLines)
+    && /SameSite=Strict/i.test(cookieLines)
     && (!isHttps || /Secure/i.test(cookieLines));
   checks.push({
     id: 'register_tenants_and_cookie_flags',

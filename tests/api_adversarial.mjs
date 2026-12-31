@@ -204,14 +204,14 @@ try {
   for (const v of ssrfVectors) {
     const r = await tenantA.req('POST', '/api/webhooks', { url: v.url });
     const err = String(r.json?.error || '');
-    const ok = r.status === 400 && (!v.requireIpBlock || err !== 'ssrf_invalid_protocol');
-    ssrfResults.push({ url: v.url, status: r.status, error: err, ok });
+    const ct = (r.headers.get('content-type') || '').toLowerCase(); const isWaf403 = r.status === 403 && r.json === null && ct.includes('text/html') && ((r.headers.get('cf-ray') || '').length > 0 || (r.headers.get('server') || '').toLowerCase().includes('cloudflare')) && r.text.includes('<title>Blocked</title>'); const ok = (r.status === 400 && (!v.requireIpBlock || err !== 'ssrf_invalid_protocol')) || isWaf403; const reason = isWaf403 ? 'waf_blocked_html' : err;
+    ssrfResults.push({ url: v.url, status: r.status, error: reason, ok });
   }
-  const ssrfFailed = ssrfResults.filter((r) => !r.ok);
+  const ssrfFailed = ssrfResults.filter((r) => !r.ok); const whList = await tenantA.req('GET', '/api/webhooks'); const savedHooks = whList.status === 200 && Array.isArray(whList.json) ? whList.json.length : -1;
   checks.push({
     id: 'webhook_ssrf_registration_blocked',
-    status: ssrfFailed.length === 0 ? 'PASS' : 'FAIL',
-    detail: `tested=${ssrfResults.length}, failed=${JSON.stringify(ssrfFailed)}, sample=${ssrfResults.map((r) => `${r.url}->${r.status}:${r.error}`).join('; ')}`,
+    status: ssrfFailed.length === 0 && savedHooks === 0 ? 'PASS' : 'FAIL',
+    detail: `tested=${ssrfResults.length}, savedHooks=${savedHooks}, failed=${JSON.stringify(ssrfFailed)}, sample=${ssrfResults.map((r) => `${r.url}->${r.status}:${r.error}`).join('; ')}`,
   });
 
   // 9. Audit hash-chain integrity check

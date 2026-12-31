@@ -188,13 +188,30 @@ try {
     }
   }
 
-  // 8. Webhook SSRF registration guard rejects loopback & IMDS
-  const wh1 = await tenantA.req('POST', '/api/webhooks', { url: 'http://169.254.169.254/latest/meta-data/' });
-  const wh2 = await tenantA.req('POST', '/api/webhooks', { url: 'http://127.0.0.1:8080/hook' });
+  // 8. Webhook SSRF registration guard rejects http:// protocol AND https:// IP blocklist vectors
+  const ssrfVectors = [
+    { url: 'http://169.254.169.254/latest/meta-data/', requireIpBlock: false },
+    { url: 'http://127.0.0.1:8080/hook', requireIpBlock: false },
+    { url: 'https://169.254.169.254/latest/meta-data/', requireIpBlock: true },
+    { url: 'https://127.0.0.1:8080/hook', requireIpBlock: true },
+    { url: 'https://10.0.0.5/hook', requireIpBlock: true },
+    { url: 'https://[::1]/hook', requireIpBlock: true },
+    { url: 'https://[::ffff:127.0.0.1]/hook', requireIpBlock: true },
+    { url: 'https://0177.0.0.1/hook', requireIpBlock: true },
+    { url: 'https://2130706433/hook', requireIpBlock: true },
+  ];
+  const ssrfResults = [];
+  for (const v of ssrfVectors) {
+    const r = await tenantA.req('POST', '/api/webhooks', { url: v.url });
+    const err = String(r.json?.error || '');
+    const ok = r.status === 400 && (!v.requireIpBlock || err !== 'ssrf_invalid_protocol');
+    ssrfResults.push({ url: v.url, status: r.status, error: err, ok });
+  }
+  const ssrfFailed = ssrfResults.filter((r) => !r.ok);
   checks.push({
     id: 'webhook_ssrf_registration_blocked',
-    status: wh1.status === 400 && wh2.status === 400 ? 'PASS' : 'FAIL',
-    detail: `imds=${wh1.status}:${wh1.json?.error}, loopback=${wh2.status}:${wh2.json?.error}`,
+    status: ssrfFailed.length === 0 ? 'PASS' : 'FAIL',
+    detail: `tested=${ssrfResults.length}, failed=${JSON.stringify(ssrfFailed)}, sample=${ssrfResults.map((r) => `${r.url}->${r.status}:${r.error}`).join('; ')}`,
   });
 
   // 9. Audit hash-chain integrity check

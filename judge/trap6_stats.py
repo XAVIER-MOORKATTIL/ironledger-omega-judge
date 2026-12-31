@@ -55,27 +55,42 @@ checks.append({
     "detail": f"median={ro.get('medianMinor')}, mad={ro.get('madMinor')}, flagged={sorted(flagged)}",
 })
 
-# 3. Settlement lag right-censoring + look-ahead leakage guard
-invoices = [
-    {"invoiceDate": "2026-01-01", "settledDate": "2026-01-02", "createdAt": "2026-01-01T09:00:00Z"},
-    {"invoiceDate": "2026-01-02", "settledDate": "2026-01-04", "createdAt": "2026-01-02T09:00:00Z"},
-    {"invoiceDate": "2026-01-03", "settledDate": None, "createdAt": "2026-01-03T09:00:00Z"},
-    {"invoiceDate": "2026-01-04", "settledDate": None, "createdAt": "2026-01-04T09:00:00Z"},
-]
-lag = predict_settlement_lag(invoices, "2026-01-10T00:00:00Z")
-censor_ok = lag.get("totalInvoices") == 4 and lag.get("settledCount") == 2 and lag.get("censoredOpenCount") == 2
+# 3. Settlement lag right-censoring (200-invoice cohort + KM monotonicity) + look-ahead leakage guard
+from datetime import date, timedelta
+invoices = []
+base_d = date(2026, 1, 1)
+for i in range(120):
+    inv_d = base_d + timedelta(days=i % 20)
+    lag_d = 1 + (i % 6)
+    invoices.append({
+        "invoiceDate": inv_d.isoformat(),
+        "settledDate": (inv_d + timedelta(days=lag_d)).isoformat(),
+        "createdAt": f"{inv_d.isoformat()}T09:00:00Z",
+    })
+for i in range(80):
+    inv_d = base_d + timedelta(days=10 + (i % 15))
+    invoices.append({
+        "invoiceDate": inv_d.isoformat(),
+        "settledDate": None,
+        "createdAt": f"{inv_d.isoformat()}T09:00:00Z",
+    })
+lag = predict_settlement_lag(invoices, "2026-02-01T00:00:00Z")
+km = lag.get("kaplanMeierCurve") or []
+km_probs = [Decimal(pt["survivalProb"]) for pt in km]
+km_ok = bool(km_probs) and all(Decimal("0") <= p <= Decimal("1") for p in km_probs) and all(km_probs[i] >= km_probs[i + 1] for i in range(len(km_probs) - 1))
+censor_ok = lag.get("totalInvoices") == 200 and lag.get("settledCount") == 120 and lag.get("censoredOpenCount") == 80 and km_ok
 leak_invoices = invoices + [
-    {"invoiceDate": "2026-01-05", "settledDate": "2026-01-06", "createdAt": "2026-01-15T00:00:00Z"}
+    {"invoiceDate": "2026-01-25", "settledDate": "2026-01-26", "createdAt": "2026-02-05T00:00:00Z"}
 ]
 leak_caught = False
 try:
-    predict_settlement_lag(leak_invoices, "2026-01-10T00:00:00Z")
+    predict_settlement_lag(leak_invoices, "2026-02-01T00:00:00Z")
 except ValueError:
     leak_caught = True
 checks.append({
     "id": "stats_right_censoring_and_leakage_guard",
     "status": "PASS" if (censor_ok and leak_caught) else "FAIL",
-    "detail": f"total={lag.get('totalInvoices')}, settled={lag.get('settledCount')}, censored={lag.get('censoredOpenCount')}, leak_caught={leak_caught}",
+    "detail": f"total={lag.get('totalInvoices')}, settled={lag.get('settledCount')}, censored={lag.get('censoredOpenCount')}, km_pts={len(km)}, km_ok={km_ok}, leak_caught={leak_caught}",
 })
 
 # 4. Waterfall exact zero-residual bridge + 1-minor tamper rejection
@@ -113,10 +128,32 @@ bal_ok = bool((for_res.get("balanceCheck") or {}).get("balanced", True))
 ben_blob = json.dumps(ben).lower()
 ben_ran = ("chi" in ben_blob or "mad" in ben_blob or "digit" in ben_blob) and ("insufficient" not in ben_blob or '"insufficient": false' in ben_blob or '"sampleSize": 160' in ben_blob)
 ben_flagged = any(k in ben_blob for k in ['"suspicious": true', '"conforms": false', '"conformity": "non', '"flagged": true', '"alert": true', 'nonconforming', 'non_conforming', 'anomaly'])
+mad_val = Decimal(str(ben["mad"])) if ben.get("mad") is not None else None
+mad_ok = (mad_val is not None) and (mad_val > Decimal("0.015")) and (ben.get("conformity") == "nonconforming")
+benford_counts = {1: 27, 2: 16, 3: 11, 4: 9, 5: 7, 6: 6, 7: 5, 8: 5, 9: 4}
+gen_entries = []
+idx_g = 0
+for d_lead, cnt in benford_counts.items():
+    for j in range(cnt):
+        amt = d_lead * 10000 + ((j * 731 + d_lead * 137) % 9999)
+        gen_entries.append({
+            "id": f"g-{idx_g}",
+            "entryDate": f"2026-02-{(idx_g % 28) + 1:02d}",
+            "status": "posted",
+            "lines": [
+                {"currency": "INR", "accountId": "1000", "amountMinor": str(amt)},
+                {"currency": "INR", "accountId": "4000", "amountMinor": str(-amt)},
+            ],
+        })
+        idx_g += 1
+ctrl_res = run_forensics({"tenantId": "t-judge-ctrl", "entries": gen_entries, "auditEvents": []})
+ctrl_ben = ctrl_res.get("benford") or {}
+ctrl_mad = Decimal(str(ctrl_ben["mad"])) if ctrl_ben.get("mad") is not None else None
+ctrl_ok = bool(ctrl_res.get("ok")) and (ctrl_ben.get("flagged") is False) and (ctrl_mad is not None) and (ctrl_mad <= Decimal("0.012"))
 checks.append({
     "id": "stats_benford_fabricated_cluster",
-    "status": "PASS" if (for_res.get("ok") and ben_ran and ben_flagged) else "FAIL",
-    "detail": f"bal_ok={bal_ok}, benford_keys={list(ben.keys())}, benford_preview={json.dumps(ben)[:220]}",
+    "status": "PASS" if (for_res.get("ok") and ben_ran and ben_flagged and mad_ok and ctrl_ok) else "FAIL",
+    "detail": f"bal_ok={bal_ok}, fab_mad={ben.get('mad')}, fab_conf={ben.get('conformity')}, ctrl_flagged={ctrl_ben.get('flagged')}, ctrl_mad={ctrl_ben.get('mad')}, ctrl_conf={ctrl_ben.get('conformity')}",
 })
 
 print(json.dumps({"checks": checks}))

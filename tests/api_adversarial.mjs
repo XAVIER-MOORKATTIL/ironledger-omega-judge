@@ -180,10 +180,59 @@ try {
       const bAccs = await tenantB.req('GET', '/api/accounts');
       const bAudit = await tenantB.req('GET', '/api/audit');
       const leaked = bAccs.text.includes(acc1Id) || bAudit.text.includes(j1Id) || bReadJ.status === 200;
+      const bRev = await tenantB.req('POST', `/api/journals/${j1Id}/reverse`, { entryDate: '2026-01-15', idempotencyKey: `brev-${nonce}` });
       checks.push({
         id: 'cross_tenant_rls_isolation',
-        status: !leaked && (bReadJ.status === 404 || bReadJ.status === 403) ? 'PASS' : 'FAIL',
-        detail: `b_read_j=${bReadJ.status}, acc_leak=${bAccs.text.includes(acc1Id)}, audit_leak=${bAudit.text.includes(j1Id)}`,
+        status: !leaked && (bReadJ.status === 404 || bReadJ.status === 403) && (bRev.status === 404 || bRev.status === 403) ? 'PASS' : 'FAIL',
+        detail: `b_read_j=${bReadJ.status}, b_rev=${bRev.status}, acc_leak=${bAccs.text.includes(acc1Id)}, audit_leak=${bAudit.text.includes(j1Id)}`,
+      });
+
+      // 7b. 5-way concurrent idempotency race
+      const raceKey = `race-${nonce}`;
+      const raceBody = {
+        entryDate: '2026-01-16',
+        description: `Race-${nonce}`,
+        idempotencyKey: raceKey,
+        lines: [
+          { accountId: acc1Id, amountMinor: '2500', currency: 'INR' },
+          { accountId: acc2Id, amountMinor: '-2500', currency: 'INR' },
+        ],
+      };
+      const raceRes = await Promise.all(
+        Array.from({ length: 5 }, () => tenantA.req('POST', '/api/journals', raceBody, { 'Idempotency-Key': raceKey }))
+      );
+      const raceIds = raceRes.map((r) => pickId(r.json, ['journal', 'entry']));
+      const raceStatuses = raceRes.map((r) => r.status);
+      const uniqueRaceIds = new Set(raceIds.filter(Boolean));
+      checks.push({
+        id: 'concurrent_idempotency_race',
+        status: raceRes.every((r) => r.status === 200 || r.status === 201) && uniqueRaceIds.size === 1 ? 'PASS' : 'FAIL',
+        detail: `statuses=${JSON.stringify(raceStatuses)}, uniqueIds=${uniqueRaceIds.size}`,
+      });
+
+      // 7c. Float string minor-unit rejection + unauth + CSRF origin rejection
+      const floatJ = await tenantA.req('POST', '/api/journals', {
+        entryDate: '2026-01-17',
+        description: 'Float reject probe',
+        idempotencyKey: `flt-${nonce}`,
+        lines: [
+          { accountId: acc1Id, amountMinor: '100.50', currency: 'INR' },
+          { accountId: acc2Id, amountMinor: '-100.50', currency: 'INR' },
+        ],
+      });
+      const anonClient = new JarClient();
+      const anonAcc = await anonClient.req('GET', '/api/accounts');
+      const anonAud = await anonClient.req('GET', '/api/audit');
+      const csrfBad = await tenantA.req('POST', '/api/accounts', {}, { Origin: 'https://evil.example' });
+      checks.push({
+        id: 'float_minor_unauth_csrf_guards',
+        status:
+          (floatJ.status === 400 || floatJ.status === 422)
+          && anonAcc.status === 401
+          && anonAud.status === 401
+          && csrfBad.status === 403
+            ? 'PASS' : 'FAIL',
+        detail: `floatJ=${floatJ.status}, anonAcc=${anonAcc.status}, anonAud=${anonAud.status}, csrfBad=${csrfBad.status}`,
       });
     }
   }

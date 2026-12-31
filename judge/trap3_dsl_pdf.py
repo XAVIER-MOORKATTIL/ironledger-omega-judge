@@ -159,6 +159,33 @@ def run_trap3(repo: Path, seed: int) -> dict[str, Any]:
         "detail": f"rc={proc.returncode}, result={ures}, stderr={proc.stderr[:180]}",
     })
 
+    # 5. End-to-end JSON IPC export-pdf with Unicode note
+    u_digest = hashlib.sha256(f"unicode-ipc-{seed}".encode("utf-8")).hexdigest()
+    u_rc, u_res, u_ms = run_worker(
+        repo,
+        "export-pdf",
+        {
+            "sha256": u_digest,
+            "total": "999.50",
+            "timestamp": "2026-12-30T12:00:00Z",
+            "unicode_note": "\u20b9 999.50 | \u4f1a\u8a08\u76e3\u67fb | \U0001f512",
+        },
+        timeout=15,
+    )
+    u_pdf = base64.b64decode(u_res["contentBase64"]) if (u_res.get("ok") and u_res.get("contentBase64")) else b""
+    u_ipc_ok = (
+        u_rc == 0
+        and bool(u_res.get("ok"))
+        and u_pdf.startswith(b"%PDF-")
+        and b"%%EOF" in u_pdf[-256:]
+        and (b"/FontFile2" in u_pdf or b"/FontFile3" in u_pdf)
+    )
+    checks.append({
+        "id": "pdf_unicode_worker_ipc",
+        "status": "PASS" if u_ipc_ok else "FAIL",
+        "detail": f"rc={u_rc}, ok={u_res.get('ok')}, bytes={len(u_pdf)}, ms={u_ms:.1f}, err={u_res.get('error')}",
+    })
+
     has_fail = any(c["status"] == "FAIL" for c in checks)
     return {"trap": "trap3_dsl_pdf", "status": "FAIL" if has_fail else "PASS", "seed": seed, "checks": checks}
 

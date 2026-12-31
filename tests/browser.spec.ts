@@ -74,7 +74,7 @@ test.describe('IronLedger Omega Browser Judge', () => {
     expect(consoleErrors, `console errors: ${consoleErrors.join(' | ')}`).toHaveLength(0);
   });
 
-  test('authenticated grid virtualization cap and offline queue persistence', async ({ page }) => {
+  test('authenticated 100k grid tail, offline IndexedDB persistence, and post-auth cookie isolation', async ({ page, context }) => {
     test.skip(!JUDGE_EMAIL || !JUDGE_PASSWORD || !JUDGE_TENANT, 'Optional JUDGE_* creds not supplied');
 
     await page.goto(TARGET_URL, { waitUntil: 'networkidle' });
@@ -83,8 +83,99 @@ test.describe('IronLedger Omega Browser Judge', () => {
     await page.getByLabel(/password/i).first().fill(JUDGE_PASSWORD);
     await page.locator('form button[type="submit"]').click();
 
-    await expect(page.getByRole('navigation', { name: 'Primary sections' })).toBeVisible({ timeout: 15000 });
+    const nav = page.getByRole('navigation', { name: 'Primary sections' });
+    await expect(nav).toBeVisible({ timeout: 15000 });
 
-    const nav = page.getByRole('navigation', { name: 'Primary sections' }); await nav.getByRole('button', { name: 'Audit & Outbox' }).click(); const gridPanel = page.getByTestId('virtual-grid-panel'); await expect(gridPanel).toBeVisible({ timeout: 10000 }); await gridPanel.scrollIntoViewIfNeeded(); const rowCount = await page.getByTestId('virtual-grid-row').count(); expect(rowCount).toBeLessThanOrEqual(80); await page.getByTestId('virtual-grid-jump').fill('5000'); await page.getByTestId('virtual-grid-jump-btn').click(); await expect(page.getByTestId('virtual-grid-window')).toBeVisible(); await nav.getByRole('button', { name: 'Ledger' }).click(); const qPanel = page.getByTestId('offline-queue-panel'); await expect(qPanel).toBeVisible({ timeout: 10000 }); await expect(page.getByTestId('offline-queue-count')).toBeVisible();
+    // Post-auth cookie & web storage isolation check
+    const authStorage = await page.evaluate(() => ({
+      cookies: document.cookie,
+      lsKeys: Object.keys(localStorage),
+      ssKeys: Object.keys(sessionStorage),
+    }));
+    expect(authStorage.cookies, 'HttpOnly session cookie exposed after login').not.toContain('ironledger_sid');
+    const tokenKeyRe = /(?:token|jwt|session|ironledger_sid|auth|bearer)/i;
+    expect(authStorage.lsKeys.filter((k) => tokenKeyRe.test(k)), 'auth keys in localStorage post-login').toHaveLength(0);
+    expect(authStorage.ssKeys.filter((k) => tokenKeyRe.test(k)), 'auth keys in sessionStorage post-login').toHaveLength(0);
+
+    // 100k-row virtualized grid cap at top and near tail (row 99,500)
+    await nav.getByRole('button', { name: 'Audit & Outbox' }).click();
+    const gridPanel = page.getByTestId('virtual-grid-panel');
+    await expect(gridPanel).toBeVisible({ timeout: 10000 });
+    await gridPanel.scrollIntoViewIfNeeded();
+    const topRows = await page.getByTestId('virtual-grid-row').count();
+    expect(topRows).toBeGreaterThan(0);
+    expect(topRows).toBeLessThanOrEqual(80);
+    await page.getByTestId('virtual-grid-jump').fill('99500');
+    await page.getByTestId('virtual-grid-jump-btn').click();
+    await expect(page.getByTestId('virtual-grid-window')).toBeVisible();
+    const tailRows = await page.getByTestId('virtual-grid-row').count();
+    expect(tailRows).toBeGreaterThan(0);
+    expect(tailRows).toBeLessThanOrEqual(80);
+
+    // Offline IndexedDB persistence across reload (non-mutating against server ledger)
+    await nav.getByRole('button', { name: 'Ledger' }).click();
+    const qPanel = page.getByTestId('offline-queue-panel');
+    await expect(qPanel).toBeVisible({ timeout: 10000 });
+    await expect(page.getByTestId('offline-queue-count')).toBeVisible();
+
+    const smokeId = `judge-smoke-${Date.now()}`;
+    try {
+      await context.setOffline(true);
+      await expect(page.getByTestId('offline-queue-status')).toBeVisible();
+      const seeded = await page.evaluate(async (id) => {
+        return await new Promise<boolean>((resolve) => {
+          try {
+            const req = indexedDB.open('ironledger_offline_queue');
+            req.onerror = () => resolve(false);
+            req.onsuccess = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains('pending_ops')) { db.close(); resolve(false); return; }
+              const tx = db.transaction('pending_ops', 'readwrite');
+              tx.objectStore('pending_ops').put({
+                id,
+                method: 'POST',
+                path: '/api/journals',
+                body: JSON.stringify({ entryDate: '2026-01-01', description: 'judge-offline-smoke', idempotencyKey: id, lines: [] }),
+                idempotencyKey: id,
+                description: 'judge-offline-smoke',
+                createdAt: new Date().toISOString(),
+              });
+              tx.oncomplete = () => { db.close(); resolve(true); };
+              tx.onerror = () => { db.close(); resolve(false); };
+            };
+          } catch {
+            resolve(false);
+          }
+        });
+      }, smokeId);
+      expect(seeded, 'seeded synthetic draft into ironledger_offline_queue/pending_ops').toBe(true);
+      await context.setOffline(false);
+
+      await page.reload({ waitUntil: 'networkidle' });
+      await expect(page.getByRole('navigation', { name: 'Primary sections' })).toBeVisible({ timeout: 15000 });
+      await page.getByRole('navigation', { name: 'Primary sections' }).getByRole('button', { name: 'Ledger' }).click();
+      await expect(page.getByTestId('offline-queue-panel')).toBeVisible({ timeout: 10000 });
+      await expect(page.getByTestId('offline-queue-count')).toContainText(/[1-9]\d*\s+queued/);
+    } finally {
+      await context.setOffline(false);
+      await page.evaluate(async (id) => {
+        await new Promise<void>((resolve) => {
+          try {
+            const req = indexedDB.open('ironledger_offline_queue');
+            req.onerror = () => resolve();
+            req.onsuccess = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains('pending_ops')) { db.close(); resolve(); return; }
+              const tx = db.transaction('pending_ops', 'readwrite');
+              tx.objectStore('pending_ops').delete(id);
+              tx.oncomplete = () => { db.close(); resolve(); };
+              tx.onerror = () => { db.close(); resolve(); };
+            };
+          } catch {
+            resolve();
+          }
+        });
+      }, smokeId).catch(() => {});
+    }
   });
 });

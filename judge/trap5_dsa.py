@@ -74,23 +74,36 @@ checks.append({
     "detail": f"anti_greedy_ok={ag_ok}, seeded16_ok={sub_ok}, target={target}, sum={sel_sum}, ms={t_sub:.1f}",
 })
 
-# 3. Streaming UTR duplicate pre-screen (50k + 25 planted duplicates, zero false negatives)
-base_utrs = [f"{1000000000000000000 + i}" for i in range(50000)]
-planted = rng.sample(base_utrs, 25)
-stream = base_utrs + planted
+# 3. Streaming UTR duplicate pre-screen (200k + 40 planted duplicates + 20x heavy hitter + HLL/CMS)
+base_utrs = [f"{1000000000000000000 + i}" for i in range(200000)]
+planted = rng.sample(base_utrs, 40)
+heavy_utr = "9999999999999999999"
+stream = base_utrs + planted + ([heavy_utr] * 20)
 rng.shuffle(stream)
 t0 = time.perf_counter()
 st_res = pre_screen_utr_duplicates(stream)
 t_st = (time.perf_counter() - t0) * 1000.0
 cands = set(st_res.get("candidate_duplicates") or [])
-missed = [u for u in planted if u not in cands]
-fp_count = max(0, len(cands) - 25)
-fp_rate = fp_count / 50000.0
-ok_st = (len(missed) == 0) and st_res.get("screenedCount") == len(stream) and fp_rate <= 0.05
+missed = [u for u in (planted + [heavy_utr]) if u not in cands]
+fp_utrs = cands - set(planted) - {heavy_utr}
+fp_rate = len(fp_utrs) / 200000.0
+est_u = int(st_res.get("estimatedUniqueCount") or 0)
+hll_ok = 170000 <= est_u <= 230000
+max_freq = int(st_res.get("maxEstimatedFrequency") or 0)
+hh_ids = {h.get("utr") for h in (st_res.get("heavyHitters") or [])}
+cms_ok = (max_freq >= 20) and (heavy_utr in hh_ids)
+rss_mb = None
+try:
+    import resource
+    raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_mb = round(raw_rss / 1024.0, 1)
+except Exception:
+    pass
+ok_st = (len(missed) == 0) and st_res.get("screenedCount") == len(stream) and fp_rate <= 0.02 and hll_ok and cms_ok
 checks.append({
     "id": "dsa_streaming_zero_fn_and_fp_rate",
     "status": "PASS" if ok_st else "FAIL",
-    "detail": f"stream={len(stream)}, planted=25, missed={len(missed)}, candidates={len(cands)}, fp_rate={fp_rate:.4f} (max 0.05), ms={t_st:.1f}",
+    "detail": f"stream={len(stream)}, missed={len(missed)}, fp_rate={fp_rate:.4f} (max 0.02), hll={est_u}, cms_max={max_freq}, heavy_hit={heavy_utr in hh_ids}, rss_mb={rss_mb}, ms={t_st:.1f}",
 })
 
 # 4. Sweep-line interval overlaps + empirical doubling-N sub-quadratic check
@@ -133,18 +146,20 @@ checks.append({
     "detail": f"known_overlaps={len(kov)}, n={iv_n}->{iv_n*2}, t1_ms={t1*1000:.1f}, t2_ms={t2*1000:.1f}, ratio={ratio:.2f}",
 })
 
-# 5. Fuzzy narration entity resolution
-vendors = [f"VENDOR_{i:04d}_ENTERPRISES" for i in range(500)] + ["ACME GLOBAL LOGISTICS", "BHARAT FREIGHT"]
+# 5. Fuzzy narration entity resolution (10k vendors: AC substring + bounded Levenshtein typo)
+vendors = [f"VENDOR_{i:05d}_ENTERPRISES" for i in range(10000)] + ["ACME GLOBAL LOGISTICS", "ACME GLBAL LOGISTIC", "BHARAT FREIGHT"]
 narration = "NEFT/HDFC0009911/ACME GLOBAL LOGISTICS/INV-404"
 t0 = time.perf_counter()
 matches = match_bank_narration(narration, vendors)
+typo_matches = match_bank_narration("ACME GLOBAL LOGISTICS", vendors)
 t_fz = (time.perf_counter() - t0) * 1000.0
 matched_names = [m.get("vendor") or m.get("name") or str(m) for m in matches]
-fz_ok = any("ACME GLOBAL LOGISTICS" in x for x in matched_names)
+typo_names = [m.get("vendor") or m.get("name") or str(m) for m in typo_matches]
+fz_ok = ("ACME GLOBAL LOGISTICS" in matched_names) and ("ACME GLBAL LOGISTIC" in typo_names) and (t_fz < 15000.0)
 checks.append({
     "id": "dsa_fuzzy_narration_match",
     "status": "PASS" if fz_ok else "FAIL",
-    "detail": f"vendors={len(vendors)}, matches={len(matches)}, top={matched_names[:2]}, ms={t_fz:.1f}",
+    "detail": f"vendors={len(vendors)}, top={matched_names[:2]}, typo_hit={'ACME GLBAL LOGISTIC' in typo_names}, ms={t_fz:.1f}",
 })
 
 # 6. Merkle inclusion proof (O(log n), tamper detection)
@@ -180,7 +195,7 @@ def run_trap5(repo: Path, seed: int) -> dict[str, Any]:
     try:
         proc = subprocess.run(
             [sys.executable, "-c", BENCH_SCRIPT, str(seed)],
-            capture_output=True, text=True, env=env, timeout=45,
+            capture_output=True, text=True, env=env, timeout=60,
         )
     except subprocess.TimeoutExpired:
         return {"trap": "trap5_dsa", "status": "FAIL", "seed": seed, "checks": [{"id": "dsa_timeout", "status": "FAIL", "detail": "Exceeded 45s budget"}]}

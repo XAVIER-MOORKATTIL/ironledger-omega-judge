@@ -66,6 +66,10 @@ const targets = [
   'https://172.16.0.1/hook',
   'https://0177.0.0.1/hook',
   'https://2130706433/hook',
+  'https://2852039166/hook',
+  'https://0x7f000001/hook',
+  'https://127.1/hook',
+  'https://[::ffff:a9fe:a9fe]/hook',
   'ftp://example.com/file',
 ];
 const allowed = [];
@@ -111,6 +115,9 @@ const server = http.createServer((req, res) => {
   } else if (req.url === '/redirect-imds') {
     res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
     res.end();
+  } else if (req.url === '/redirect-loop') {
+    res.writeHead(302, { Location: '/redirect-loop' });
+    res.end();
   } else if (req.url === '/tarpit') {
     const t = setTimeout(() => { if (!res.destroyed) { res.writeHead(200); res.end('late'); } }, 2500);
     t.unref();
@@ -148,6 +155,7 @@ try {
 
 for (const [key, path, opts] of [
   ['redirect', '/redirect-imds', { timeoutMs: 2000, maxResponseBytes: 65536 }],
+  ['redirect_loop', '/redirect-loop', { timeoutMs: 2000, maxResponseBytes: 65536 }],
   ['tarpit', '/tarpit', { timeoutMs: 300, maxResponseBytes: 65536 }],
   ['bomb', '/bomb', { timeoutMs: 2000, maxResponseBytes: 65536 }],
 ]) {
@@ -171,6 +179,7 @@ try {
   const r = JSON.parse(out.split('\n').pop());
   checks.push({ id: 'webhook_hmac_and_event_id', status: r.hmac?.ok ? 'PASS' : 'FAIL', detail: JSON.stringify(r.hmac) });
   checks.push({ id: 'webhook_redirect_blocked', status: r.redirect?.blocked ? 'PASS' : 'FAIL', detail: JSON.stringify(r.redirect) });
+  checks.push({ id: 'webhook_redirect_loop_blocked', status: r.redirect_loop?.blocked ? 'PASS' : 'FAIL', detail: JSON.stringify(r.redirect_loop) });
   checks.push({ id: 'webhook_tarpit_timeout', status: r.tarpit?.blocked ? 'PASS' : 'FAIL', detail: JSON.stringify(r.tarpit) });
   checks.push({ id: 'webhook_response_bomb_capped', status: r.bomb?.blocked ? 'PASS' : 'FAIL', detail: JSON.stringify(r.bomb) });
 } catch (err) {

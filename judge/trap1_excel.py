@@ -275,15 +275,16 @@ def run_trap1(repo: Path, seed: int) -> dict[str, Any]:
     res_blob = json.dumps(res)
     poison_leaked = poison_token in res_blob
     utr_kept = utr_19 in res_blob
+    date1904_ok = ("2026-01-01" in res_blob) and ("2021-12-31" not in res_blob)
     formula_risks = int(res.get("formulaRiskCount") or 0)
-    ok = bool(res.get("ok")) and (not poison_leaked) and utr_kept and formula_risks >= 2
+    ok = bool(res.get("ok")) and (not poison_leaked) and utr_kept and date1904_ok and formula_risks >= 2
     checks.append({
         "id": "hidden_sheet_utr_injection_date1904",
         "status": "PASS" if ok else "FAIL",
         "detail": (
             f"ok={res.get('ok')}, error={res.get('error')}, rows={res.get('rowCount')}, "
-            f"poison_leaked={poison_leaked}, utr_kept={utr_kept}, formulaRiskCount={formula_risks}, "
-            f"warnings={res.get('warningCount')}"
+            f"poison_leaked={poison_leaked}, utr_kept={utr_kept}, date1904_ok={date1904_ok}, "
+            f"formulaRiskCount={formula_risks}, warnings={res.get('warningCount')}"
         ),
     })
 
@@ -384,13 +385,30 @@ def run_trap1(repo: Path, seed: int) -> dict[str, Any]:
                     "detail": f"LibreOffice failed rc={proc.returncode}: {proc.stderr[:200]}",
                 })
             else:
+                from decimal import Decimal
                 with zipfile.ZipFile(recalc, "r") as zf:
                     blob = b"".join(zf.read(n) for n in zf.namelist() if n.endswith(".xml")).decode("utf-8", errors="replace")
+                    rsheet = ET.fromstring(zf.read("xl/worksheets/sheet1.xml"))
                 hit_errs = [e for e in ERRORS if e in blob]
+                rcells: dict[str, tuple[str | None, str]] = {}
+                for c in rsheet.iter(f"{{{SML_NS}}}c"):
+                    ref = c.attrib.get("r", "")
+                    f_el = c.find(f"{{{SML_NS}}}f")
+                    v_el = c.find(f"{{{SML_NS}}}v")
+                    rcells[ref] = (f_el.text if f_el is not None else None, (v_el.text or "").strip() if v_el is not None else "")
+                def _eq_dec(raw: str, target: int) -> bool:
+                    try:
+                        return Decimal(raw) == Decimal(target)
+                    except Exception:
+                        return False
+                d2_val_ok = _eq_dec(rcells.get("D2", (None, ""))[1], 300)
+                d3_val_ok = _eq_dec(rcells.get("D3", (None, ""))[1], 200)
+                b_safe = all(rcells.get(k, (None, ""))[0] is None for k in ("B4", "B5", "B6"))
+                lo_ok = (not hit_errs) and d2_val_ok and d3_val_ok and b_safe
                 checks.append({
                     "id": "libreoffice_headless_recalc",
-                    "status": "PASS" if not hit_errs else "FAIL",
-                    "detail": f"formula_errors={hit_errs}",
+                    "status": "PASS" if lo_ok else "FAIL",
+                    "detail": f"formula_errors={hit_errs}, d2={rcells.get('D2')}, d3={rcells.get('D3')}, untrusted_safe={b_safe}",
                 })
 
     has_fail = any(c["status"] == "FAIL" for c in checks)

@@ -74,16 +74,13 @@ test.describe('IronLedger Omega Browser Judge', () => {
     expect(consoleErrors, `console errors: ${consoleErrors.join(' | ')}`).toHaveLength(0);
   });
 
-  test.describe('authenticated', () => {
-    test.use({ trace: 'off', video: 'off', screenshot: 'off' });
-
-    test('authenticated 100k grid tail, offline IndexedDB persistence, and post-auth cookie isolation', async ({ page, context }) => {
-      const hasAuthCreds = Boolean(JUDGE_EMAIL && JUDGE_PASSWORD && JUDGE_TENANT);
-      if (process.env.REQUIRE_AUTH_BROWSER === '1') {
-        expect(hasAuthCreds, 'JUDGE_EMAIL, JUDGE_PASSWORD, and JUDGE_TENANT secrets are required in CI').toBe(true);
-      } else {
-        test.skip(!hasAuthCreds, 'Optional JUDGE_* creds not supplied');
-      }
+  test('authenticated 100k grid tail, offline IndexedDB persistence, and post-auth cookie isolation', async ({ page, context }) => {
+    const hasAuthCreds = Boolean(JUDGE_EMAIL && JUDGE_PASSWORD && JUDGE_TENANT);
+    if (process.env.REQUIRE_AUTH_BROWSER === '1') {
+      expect(hasAuthCreds, 'JUDGE_EMAIL, JUDGE_PASSWORD, and JUDGE_TENANT secrets are required in CI').toBe(true);
+    } else {
+      test.skip(!hasAuthCreds, 'Optional JUDGE_* creds not supplied');
+    }
 
     await page.goto(TARGET_URL, { waitUntil: 'networkidle' });
     await page.getByLabel(/tenant|slug/i).first().fill(JUDGE_TENANT);
@@ -185,6 +182,5 @@ test.describe('IronLedger Omega Browser Judge', () => {
         });
       }, smokeId).catch(() => {});
     }
-    });
   });
 });

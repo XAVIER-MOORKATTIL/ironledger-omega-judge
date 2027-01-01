@@ -178,10 +178,10 @@ try {
   const out = stdout.trim();
   const r = JSON.parse(out.split('\n').pop());
   checks.push({ id: 'webhook_hmac_and_event_id', status: r.hmac?.ok ? 'PASS' : 'FAIL', detail: JSON.stringify(r.hmac) });
-  checks.push({ id: 'webhook_redirect_blocked', status: r.redirect?.blocked ? 'PASS' : 'FAIL', detail: JSON.stringify(r.redirect) });
-  checks.push({ id: 'webhook_redirect_loop_blocked', status: r.redirect_loop?.blocked ? 'PASS' : 'FAIL', detail: JSON.stringify(r.redirect_loop) });
-  checks.push({ id: 'webhook_tarpit_timeout', status: r.tarpit?.blocked ? 'PASS' : 'FAIL', detail: JSON.stringify(r.tarpit) });
-  checks.push({ id: 'webhook_response_bomb_capped', status: r.bomb?.blocked ? 'PASS' : 'FAIL', detail: JSON.stringify(r.bomb) });
+  checks.push({ id: 'webhook_redirect_blocked', status: r.redirect?.blocked && r.redirect?.err === 'ssrf_redirect_blocked' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.redirect) });
+  checks.push({ id: 'webhook_redirect_loop_blocked', status: r.redirect_loop?.blocked && r.redirect_loop?.err === 'ssrf_redirect_blocked' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.redirect_loop) });
+  checks.push({ id: 'webhook_tarpit_timeout', status: r.tarpit?.blocked && r.tarpit?.err === 'webhook_timeout' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.tarpit) });
+  checks.push({ id: 'webhook_response_bomb_capped', status: r.bomb?.blocked && r.bomb?.err === 'webhook_response_too_large' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.bomb) });
 } catch (err) {
   checks.push({ id: 'hostile_server_harness', status: 'FAIL', detail: String(err.stderr || err) });
 } finally {

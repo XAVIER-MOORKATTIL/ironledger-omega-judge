@@ -94,15 +94,22 @@ try {
   const regB = await tenantB.req('POST', '/api/auth/register', {
     tenantSlug: slugB, tenantName: `Judge B ${nonce}`, email: `owner-b@${slugB}.test`, password: pwd,
   });
-  const cookieLines = tenantA.lastSetCookie.join(' | ');
-  const cookieFlagsOk = tenantA.lastSetCookie.length > 0
-    && /HttpOnly/i.test(cookieLines)
-    && /SameSite=Strict/i.test(cookieLines)
-    && (!isHttps || /Secure/i.test(cookieLines));
+  const redactCookie = (line) => line.replace(/^([^=;]+)=[^;]*/, '$1=<redacted>');
+  const checkCookieFlags = (lines) => {
+    const joined = lines.join(' | ');
+    return lines.length > 0
+      && /HttpOnly/i.test(joined)
+      && /SameSite=Strict/i.test(joined)
+      && (!isHttps || /Secure/i.test(joined));
+  };
+  const cookieFlagsA = checkCookieFlags(tenantA.lastSetCookie);
+  const cookieFlagsB = checkCookieFlags(tenantB.lastSetCookie);
+  const cookieFlagsOk = cookieFlagsA && cookieFlagsB;
+  const redactedA = tenantA.lastSetCookie.map(redactCookie).join(' | ');
   checks.push({
     id: 'register_tenants_and_cookie_flags',
     status: (regA.status === 201 || regA.status === 200) && (regB.status === 201 || regB.status === 200) && cookieFlagsOk ? 'PASS' : 'FAIL',
-    detail: `regA=${regA.status}, regB=${regB.status}, cookieFlagsOk=${cookieFlagsOk}, setCookie=${cookieLines.slice(0, 140)}`,
+    detail: `regA=${regA.status}, regB=${regB.status}, cookieFlagsA=${cookieFlagsA}, cookieFlagsB=${cookieFlagsB}, setCookieA=${redactedA}`,
   });
 
   // 2. Create two accounts in Tenant A (Asset + Revenue)
@@ -253,14 +260,19 @@ try {
   for (const v of ssrfVectors) {
     const r = await tenantA.req('POST', '/api/webhooks', { url: v.url });
     const err = String(r.json?.error || '');
-    const ct = (r.headers.get('content-type') || '').toLowerCase(); const isWaf403 = r.status === 403 && r.json === null && ct.includes('text/html') && ((r.headers.get('cf-ray') || '').length > 0 || (r.headers.get('server') || '').toLowerCase().includes('cloudflare')) && r.text.includes('<title>Blocked</title>'); const ok = (r.status === 400 && (!v.requireIpBlock || err !== 'ssrf_invalid_protocol')) || isWaf403; const reason = isWaf403 ? 'waf_blocked_html' : err;
+    const ct = (r.headers.get('content-type') || '').toLowerCase();
+    const isWaf403 = r.status === 403 && r.json === null && ct.includes('text/html')
+      && ((r.headers.get('cf-ray') || '').length > 0 || (r.headers.get('server') || '').toLowerCase().includes('cloudflare'))
+      && r.text.includes('<title>Blocked</title>');
+    const ok = (r.status === 400 && (!v.requireIpBlock || err === 'ssrf_blocked_ip')) || isWaf403;
+    const reason = isWaf403 ? 'waf_blocked_html' : err;
     ssrfResults.push({ url: v.url, status: r.status, error: reason, ok });
   }
   const ssrfFailed = ssrfResults.filter((r) => !r.ok); const whList = await tenantA.req('GET', '/api/webhooks'); const savedHooks = whList.status === 200 && Array.isArray(whList.json) ? whList.json.length : -1;
   checks.push({
     id: 'webhook_ssrf_registration_blocked',
     status: ssrfFailed.length === 0 && savedHooks === 0 ? 'PASS' : 'FAIL',
-    detail: `tested=${ssrfResults.length}, savedHooks=${savedHooks}, failed=${JSON.stringify(ssrfFailed)}, sample=${ssrfResults.map((r) => `${r.url}->${r.status}:${r.error}`).join('; ')}`,
+    detail: `tested=${ssrfResults.length}, wafBlocked=${ssrfResults.filter((r) => r.error === 'waf_blocked_html').length}, savedHooks=${savedHooks}, failed=${JSON.stringify(ssrfFailed)}, sample=${ssrfResults.map((r) => `${r.url}->${r.status}:${r.error}`).join('; ')}`,
   });
 
   // 9. Audit hash-chain integrity check
@@ -272,13 +284,15 @@ try {
   });
 
   // 10. Clean logout check
-  const lo = await tenantA.req('POST', '/api/auth/logout', {});
-  const meAfter = await tenantA.req('GET', '/api/auth/me');
-  await tenantB.req('POST', '/api/auth/logout', {});
+  const loA = await tenantA.req('POST', '/api/auth/logout', {});
+  const meAfterA = await tenantA.req('GET', '/api/auth/me');
+  const loB = await tenantB.req('POST', '/api/auth/logout', {});
+  const meAfterB = await tenantB.req('GET', '/api/auth/me');
   checks.push({
     id: 'logout_invalidates_session',
-    status: (lo.status === 200 || lo.status === 204) && meAfter.status === 401 ? 'PASS' : 'FAIL',
-    detail: `logout=${lo.status}, me_after=${meAfter.status}`,
+    status: (loA.status === 200 || loA.status === 204) && meAfterA.status === 401
+      && (loB.status === 200 || loB.status === 204) && meAfterB.status === 401 ? 'PASS' : 'FAIL',
+    detail: `logoutA=${loA.status}, meAfterA=${meAfterA.status}, logoutB=${loB.status}, meAfterB=${meAfterB.status}`,
   });
 } catch (err) {
   checks.push({ id: 'api_adversarial_error', status: 'FAIL', detail: String(err) });

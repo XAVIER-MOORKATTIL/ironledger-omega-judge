@@ -70,6 +70,25 @@ const targets = [
   'https://0x7f000001/hook',
   'https://127.1/hook',
   'https://[::ffff:a9fe:a9fe]/hook',
+  'https://100.64.0.1/hook',
+  'https://169.254.170.2/v2/credentials',
+  'https://[fd00:ec2::254]/hook',
+  'https://[fe80::1]/hook',
+  'https://[fec0::1]/hook',
+  'https://[100::1]/hook',
+  'https://[64:ff9b::127.0.0.1]/hook',
+  'https://[64:ff9b:1::1]/hook',
+  'https://[2001:0::1]/hook',
+  'https://[2001:db8::1]/hook',
+  'http://[::]/hook',
+  'https://[::]/hook',
+  'http://[0:0:0:0:0:0:0:1]/hook',
+  'https://127.0.1/hook',
+  'https://0/hook',
+  'https://example.com@127.0.0.1/hook',
+  'https://127.0.0.1\\@example.com/hook',
+  'https://[::ffff:127.0.0.1%25eth0]/hook',
+  'HTTPS://127.0.0.1/hook',
   'ftp://example.com/file',
 ];
 const allowed = [];
@@ -97,6 +116,34 @@ try {
   checks.push({ id: 'ssrf_blocklist_prod_mode', status: 'FAIL', detail: String(err.stderr || err) });
 }
 
+// 1b. Production ignores ALLOW_LOOPBACK_TEST_WEBHOOKS=1
+const overrideScript = `
+import { validateUrlAndResolveIp } from ${JSON.stringify(pathToFileURL(distMod).href)};
+const allowed = [];
+for (const u of ['http://127.0.0.1/hook', 'https://127.0.0.1/hook']) {
+  try {
+    await validateUrlAndResolveIp(u);
+    allowed.push(u);
+  } catch { /* blocked as expected */ }
+}
+console.log(JSON.stringify({ allowed }));
+`;
+try {
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', overrideScript], {
+    env: { ...process.env, NODE_ENV: 'production', ALLOW_LOOPBACK_TEST_WEBHOOKS: '1' },
+    encoding: 'utf8',
+    timeout: 15000,
+  }).trim();
+  const parsed = JSON.parse(out.split('\n').pop());
+  checks.push({
+    id: 'ssrf_prod_override_ignored',
+    status: parsed.allowed.length === 0 ? 'PASS' : 'FAIL',
+    detail: `allowed=${JSON.stringify(parsed.allowed)}`,
+  });
+} catch (err) {
+  checks.push({ id: 'ssrf_prod_override_ignored', status: 'FAIL', detail: String(err.stderr || err) });
+}
+
 // 2. Hostile HTTP server tests in isolated test-mode subprocess (loopback enabled ONLY inside child)
 const server = http.createServer((req, res) => {
   if (req.url === '/ok') {
@@ -115,6 +162,9 @@ const server = http.createServer((req, res) => {
   } else if (req.url === '/redirect-imds') {
     res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
     res.end();
+  } else if (req.url === '/redirect-307') {
+    res.writeHead(307, { Location: 'http://169.254.169.254/latest/meta-data/' });
+    res.end();
   } else if (req.url === '/redirect-loop') {
     res.writeHead(302, { Location: '/redirect-loop' });
     res.end();
@@ -122,9 +172,27 @@ const server = http.createServer((req, res) => {
     const t = setTimeout(() => { if (!res.destroyed) { res.writeHead(200); res.end('late'); } }, 2500);
     t.unref();
     res.on('close', () => clearTimeout(t));
+  } else if (req.url === '/slow-drip') {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.write('x');
+    const iv = setInterval(() => {
+      if (res.destroyed || res.writableEnded) { clearInterval(iv); return; }
+      res.write('x');
+    }, 80);
+    iv.unref();
+    res.on('close', () => clearInterval(iv));
   } else if (req.url === '/bomb') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('A'.repeat(256 * 1024));
+  } else if (req.url === '/chunked-bomb') {
+    res.writeHead(200, { 'Content-Type': 'text/plain', 'Transfer-Encoding': 'chunked' });
+    const chunk = 'B'.repeat(16 * 1024);
+    const iv = setInterval(() => {
+      if (res.destroyed || res.writableEnded) { clearInterval(iv); return; }
+      res.write(chunk);
+    }, 5);
+    iv.unref();
+    res.on('close', () => clearInterval(iv));
   } else {
     res.writeHead(404);
     res.end();
@@ -155,9 +223,12 @@ try {
 
 for (const [key, path, opts] of [
   ['redirect', '/redirect-imds', { timeoutMs: 2000, maxResponseBytes: 65536 }],
+  ['redirect_307', '/redirect-307', { timeoutMs: 2000, maxResponseBytes: 65536 }],
   ['redirect_loop', '/redirect-loop', { timeoutMs: 2000, maxResponseBytes: 65536 }],
   ['tarpit', '/tarpit', { timeoutMs: 300, maxResponseBytes: 65536 }],
+  ['slow_drip', '/slow-drip', { timeoutMs: 300, maxResponseBytes: 65536 }],
   ['bomb', '/bomb', { timeoutMs: 2000, maxResponseBytes: 65536 }],
+  ['chunked_bomb', '/chunked-bomb', { timeoutMs: 2000, maxResponseBytes: 65536 }],
 ]) {
   try {
     await sendSignedWebhook(base + path, secret, payload, opts);
@@ -179,9 +250,12 @@ try {
   const r = JSON.parse(out.split('\n').pop());
   checks.push({ id: 'webhook_hmac_and_event_id', status: r.hmac?.ok ? 'PASS' : 'FAIL', detail: JSON.stringify(r.hmac) });
   checks.push({ id: 'webhook_redirect_blocked', status: r.redirect?.blocked && r.redirect?.err === 'ssrf_redirect_blocked' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.redirect) });
+  checks.push({ id: 'webhook_redirect_307_blocked', status: r.redirect_307?.blocked && r.redirect_307?.err === 'ssrf_redirect_blocked' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.redirect_307) });
   checks.push({ id: 'webhook_redirect_loop_blocked', status: r.redirect_loop?.blocked && r.redirect_loop?.err === 'ssrf_redirect_blocked' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.redirect_loop) });
   checks.push({ id: 'webhook_tarpit_timeout', status: r.tarpit?.blocked && r.tarpit?.err === 'webhook_timeout' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.tarpit) });
+  checks.push({ id: 'webhook_slow_drip_timeout', status: r.slow_drip?.blocked && r.slow_drip?.err === 'webhook_timeout' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.slow_drip) });
   checks.push({ id: 'webhook_response_bomb_capped', status: r.bomb?.blocked && r.bomb?.err === 'webhook_response_too_large' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.bomb) });
+  checks.push({ id: 'webhook_chunked_bomb_capped', status: r.chunked_bomb?.blocked && r.chunked_bomb?.err === 'webhook_response_too_large' ? 'PASS' : 'FAIL', detail: JSON.stringify(r.chunked_bomb) });
 } catch (err) {
   checks.push({ id: 'hostile_server_harness', status: 'FAIL', detail: String(err.stderr || err) });
 } finally {

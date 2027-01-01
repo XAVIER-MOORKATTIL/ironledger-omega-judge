@@ -50,7 +50,12 @@ try {
   const xfo = h.get('x-frame-options') || '';
   const hsts = h.get('strict-transport-security') || '';
   const headerIssues = [];
-  if (!csp) headerIssues.push('missing_csp');
+  if (!csp) {
+    headerIssues.push('missing_csp');
+  } else {
+    if (/'unsafe-inline'/i.test(csp)) headerIssues.push('csp_unsafe_inline');
+    if (/'unsafe-eval'/i.test(csp)) headerIssues.push('csp_unsafe_eval');
+  }
   if (xcto.toLowerCase() !== 'nosniff') headerIssues.push(`bad_xcto:${xcto}`);
   if (!xfo && !csp.toLowerCase().includes('frame-ancestors')) headerIssues.push('missing_clickjack_guard');
   if (isHttps && !hsts) headerIssues.push('missing_hsts_on_https');
@@ -61,7 +66,7 @@ try {
   });
 
   // 3. Unauthenticated access rejected with 401 on protected routes
-  const protectedPaths = ['/api/auth/me', '/api/accounts', '/api/journals', '/api/trial-balance', '/api/audit', '/api/periods', '/api/webhooks'];
+  const protectedPaths = ['/api/auth/me', '/api/accounts', '/api/journals', '/api/trial-balance', '/api/audit', '/api/audit/verify', '/api/periods', '/api/webhooks'];
   const badAuth = [];
   for (const p of protectedPaths) {
     const r = await hit(p);
@@ -105,19 +110,26 @@ try {
     headers: { 'Content-Type': 'application/json', Origin: origin },
     body: JSON.stringify({ pad: 'x'.repeat(120 * 1024) }),
   });
-  const leakStack = /at\s+\w+\s+\(|node_modules|\.ts:\d+/i.test(badJson.text + big.text);
+  const leakStack = /at\s+\w+\s+\(|node_modules|\.(?:ts|js|mjs):\d+|SyntaxError:|ReferenceError:|TypeError:/i.test(badJson.text + big.text);
   checks.push({
     id: 'malformed_and_oversize_json',
     status: badJson.status === 400 && (big.status === 413 || big.status === 400) && !leakStack ? 'PASS' : 'FAIL',
     detail: `bad_json=${badJson.status}, oversize=${big.status}, stack_leak=${leakStack}`,
   });
 
-  // 7. Cookie flags on login failure / no unexpected session cookie leaked
-  const setCookie = csrf.headers.get('set-cookie') || '';
+  // 7. No session cookie issued on CSRF rejection OR same-origin failed login
+  const badLogin = await hit('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin },
+    body: JSON.stringify({ tenantSlug: 'nonexistent-judge', email: 'nobody@judge.invalid', password: 'WrongPassword123!' }),
+  });
+  const getCookies = (hdrs) => (typeof hdrs.getSetCookie === 'function' ? hdrs.getSetCookie() : (hdrs.get('set-cookie') ? [hdrs.get('set-cookie')] : []));
+  const csrfCookies = getCookies(csrf.headers);
+  const badLoginCookies = getCookies(badLogin.headers);
   checks.push({
     id: 'no_cookie_on_rejected_login',
-    status: setCookie === '' ? 'PASS' : 'FAIL',
-    detail: `set_cookie_present=${Boolean(setCookie)}`,
+    status: badLogin.status >= 400 && badLogin.status < 500 && csrfCookies.length === 0 && badLoginCookies.length === 0 ? 'PASS' : 'FAIL',
+    detail: `bad_login_status=${badLogin.status}, csrf_cookie_present=${csrfCookies.length > 0}, bad_login_cookie_present=${badLoginCookies.length > 0}`,
   });
 } catch (err) {
   checks.push({ id: 'http_security_error', status: 'FAIL', detail: String(err) });

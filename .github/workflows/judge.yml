@@ -57,6 +57,9 @@ jobs:
           INPUT_SEED: ${{ inputs.seed }}
         run: |
           if [ -n "$INPUT_SEED" ]; then
+            case "$INPUT_SEED" in
+              ''|*[!0-9]*|0) echo "Invalid seed: must be a positive integer"; exit 1 ;;
+            esac
             RUN_SEED="$INPUT_SEED"
           else
             RUN_SEED="$(python -c 'import secrets; print(secrets.randbelow(2**31 - 1) + 1)')"
@@ -73,7 +76,7 @@ jobs:
             fonts-noto-core \
             fonts-noto-cjk \
             fonts-noto-color-emoji
-          python -m pip install --no-cache-dir fpdf2 fonttools
+          python -m pip install --no-cache-dir fpdf2==2.9.1 fonttools==4.69.1
 
       - name: Build target API (for real webhookSender tests)
         working-directory: target/apps/api
@@ -81,7 +84,7 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run Python Judge Suites (strict ? zero skips allowed)
+      - name: Run Python Judge Suites (strict — zero skips allowed)
         working-directory: judge
         env:
           RUN_SEED: ${{ steps.seed.outputs.value }}
@@ -128,6 +131,7 @@ jobs:
         with:
           name: ironledger-judge-reports
           path: judge/*-report.json
+          retention-days: 14
           if-no-files-found: warn
 
   judge-browser:
@@ -166,6 +170,7 @@ jobs:
           JUDGE_EMAIL: ${{ secrets.JUDGE_EMAIL }}
           JUDGE_PASSWORD: ${{ secrets.JUDGE_PASSWORD }}
           JUDGE_TENANT: ${{ secrets.JUDGE_TENANT }}
+          REQUIRE_AUTH_BROWSER: "1"
         run: |
           npx playwright test tests/browser.spec.ts --workers=2 --reporter=list
 
@@ -177,4 +182,5 @@ jobs:
           path: |
             judge/test-results/
             judge/playwright-report/
+          retention-days: 7
           if-no-files-found: ignore

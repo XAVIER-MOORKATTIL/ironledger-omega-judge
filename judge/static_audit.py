@@ -286,13 +286,14 @@ def scan_pg_rls_and_set_local(
         add_finding(findings, "FAIL", "pg_missing_migrations", "db/postgres/migrations", 1, "Directory missing")
         return
 
-    all_sql = []
+    all_sql: list[tuple[str, str]] = []
     for p in sorted(mig_dir.glob("*.sql")):
         rel = rel_posix(p, root)
         txt = p.read_text(encoding="utf-8", errors="replace")
         all_sql.append((rel, txt))
 
-    combined_upper = "\n".join(t for _, t in all_sql).upper()
+    combined_sql = "\n".join(t for _, t in all_sql)
+    combined_upper = combined_sql.upper()
     force_rls_count = combined_upper.count("FORCE ROW LEVEL SECURITY")
     deferrable_count = combined_upper.count("DEFERRABLE INITIALLY DEFERRED")
     gist_count = combined_upper.count("EXCLUDE USING GIST")
@@ -304,37 +305,129 @@ def scan_pg_rls_and_set_local(
     if gist_count == 0:
         add_finding(findings, "FAIL", "pg_missing_btree_gist", "db/postgres/migrations", 1, "No EXCLUDE USING gist found")
 
-    set_session_re = re.compile(r"\bSET\s+(?!LOCAL\b)app\.[a-zA-Z_][a-zA-Z0-9_]*\b", re.IGNORECASE)
-    set_config_session_re = re.compile(r"set_config\s*\(\s*['\"]app\.[^'\"]+['\"]\s*,[^)]*,\s*false\s*\)", re.IGNORECASE)
+    # Per-table RLS & policy coverage (supports literal ALTER TABLE + DO $$ ARRAY[...] loops)
+    exempt_tables = {"schema_migrations", "runtime_heartbeats"}
+    created_tables = {
+        m.group(1).lower()
+        for m in re.finditer(
+            r"(?im)^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)",
+            combined_sql,
+        )
+    }
+    enable_tbls = {
+        m.group(1).lower()
+        for m in re.finditer(
+            r"(?im)\bALTER\s+TABLE\s+(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY\b",
+            combined_sql,
+        )
+    }
+    force_tbls = {
+        m.group(1).lower()
+        for m in re.finditer(
+            r"(?im)\bALTER\s+TABLE\s+(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+FORCE\s+ROW\s+LEVEL\s+SECURITY\b",
+            combined_sql,
+        )
+    }
+    policy_tbls = {
+        m.group(1).lower()
+        for m in re.finditer(
+            r"(?im)\bCREATE\s+POLICY\s+\S+\s+ON\s+(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)\b",
+            combined_sql,
+        )
+    }
+    for blk in re.finditer(r"(?is)\bDO\s+\$\$.*?\$\$\s*;", combined_sql):
+        btxt = blk.group(0)
+        bup = btxt.upper()
+        arr_tbls: set[str] = set()
+        for arr in re.finditer(r"(?is)ARRAY\s*\[([^\]]+)\]", btxt):
+            arr_tbls |= {q.group(1).lower() for q in re.finditer(r"'([a-zA-Z_][a-zA-Z0-9_]*)'", arr.group(1))}
+        if not arr_tbls:
+            continue
+        if "ENABLE ROW LEVEL SECURITY" in bup:
+            enable_tbls |= arr_tbls
+        if "FORCE ROW LEVEL SECURITY" in bup:
+            force_tbls |= arr_tbls
+        if "CREATE POLICY" in bup and "APP.TENANT_ID" in bup:
+            policy_tbls |= arr_tbls
+
+    tenant_tables = sorted(created_tables - exempt_tables)
+    missing_rls: list[str] = []
+    for tbl in tenant_tables:
+        gaps = []
+        if tbl not in enable_tbls:
+            gaps.append("ENABLE")
+        if tbl not in force_tbls:
+            gaps.append("FORCE")
+        if tbl not in policy_tbls:
+            gaps.append("POLICY")
+        if gaps:
+            missing_rls.append(f"{tbl}({','.join(gaps)})")
+            add_finding(findings, "FAIL", "pg_table_missing_rls", "db/postgres/migrations", 1, f"{tbl}: missing {','.join(gaps)}")
+
+    # Ensure SECURITY DEFINER functions pin search_path
+    sec_def_missing: list[str] = []
+    for rel, txt in all_sql:
+        for fn in re.finditer(
+            r"(?is)CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(.*?\bAS\s+\$\$",
+            txt,
+        ):
+            hdr = fn.group(0)
+            if re.search(r"(?i)\bSECURITY\s+DEFINER\b", hdr) and not re.search(r"(?i)\bSET\s+search_path\b", hdr):
+                sec_def_missing.append(fn.group(1))
+                add_finding(findings, "FAIL", "pg_secdef_missing_search_path", rel, 1, fn.group(1))
+
+    set_session_re = re.compile(r"\b(?:SET\s+(?:SESSION\s+)?(?!LOCAL\b)|RESET\s+)app\.[a-zA-Z_][a-zA-Z0-9_]*\b", re.IGNORECASE)
+    set_config_session_re = re.compile(r"set_config\s*\(\s*['\"]app\.[^'\"]+['\"]\s*,[^;)]*?,\s*false\s*\)", re.IGNORECASE | re.DOTALL)
 
     bad_set_hits = 0
     for rel, txt in all_sql:
         for i, line in enumerate(txt.splitlines(), 1):
             if line.lstrip().startswith("--"):
                 continue
-            if set_session_re.search(line) or set_config_session_re.search(line):
+            if set_session_re.search(line):
                 bad_set_hits += 1
                 add_finding(findings, "FAIL", "pg_session_scoped_set", rel, i, line)
+        cleaned_sql = "\n".join(ln for ln in txt.splitlines() if not ln.lstrip().startswith("--"))
+        if set_config_session_re.search(cleaned_sql):
+            bad_set_hits += 1
+            add_finding(findings, "FAIL", "pg_session_scoped_set", rel, 1, "set_config(..., false) on app.*")
 
-    api_src = root / "apps" / "api" / "src"
-    if api_src.is_dir():
-        for p in sorted(api_src.rglob("*.ts")):
+    code_exts = {".ts", ".js", ".mjs", ".cjs", ".mts"}
+    for src_root in (root / "apps" / "api" / "src", root / "apps" / "worker" / "src"):
+        if not src_root.is_dir():
+            continue
+        for p in sorted(src_root.rglob("*")):
+            if not p.is_file() or p.suffix not in code_exts:
+                continue
             rel = rel_posix(p, root)
             txt = p.read_text(encoding="utf-8", errors="replace")
+            kept_lines: list[str] = []
             for i, line in enumerate(txt.splitlines(), 1):
                 if is_comment_line(line):
                     continue
-                if set_session_re.search(line) or set_config_session_re.search(line):
+                kept_lines.append(line)
+                if set_session_re.search(line):
                     bad_set_hits += 1
                     add_finding(findings, "FAIL", "pg_session_scoped_set", rel, i, line)
+            if set_config_session_re.search("\n".join(kept_lines)):
+                bad_set_hits += 1
+                add_finding(findings, "FAIL", "pg_session_scoped_set", rel, 1, "set_config(..., false) on app.*")
 
-    status = "PASS" if (force_rls_count > 0 and deferrable_count > 0 and gist_count > 0 and bad_set_hits == 0) else "FAIL"
+    status = "PASS" if (
+        force_rls_count > 0
+        and deferrable_count > 0
+        and gist_count > 0
+        and bad_set_hits == 0
+        and not missing_rls
+        and not sec_def_missing
+    ) else "FAIL"
     checks.append({
         "id": "pg_migrations_rls",
         "status": status,
         "detail": (
-            f"FORCE_RLS={force_rls_count}, DEFERRABLE={deferrable_count}, "
-            f"EXCLUDE_GIST={gist_count}, bad_session_SET={bad_set_hits}"
+            f"tenant_tables={len(tenant_tables)}, missing_rls={missing_rls}, "
+            f"secdef_no_path={sec_def_missing}, FORCE_RLS={force_rls_count}, "
+            f"DEFERRABLE={deferrable_count}, EXCLUDE_GIST={gist_count}, bad_session_SET={bad_set_hits}"
         ),
     })
 
@@ -342,20 +435,28 @@ def scan_pg_rls_and_set_local(
 def scan_api_pkg_deps(
     root: Path, findings: list[dict[str, Any]], checks: list[dict[str, Any]]
 ) -> None:
-    pkg_path = root / "apps" / "api" / "package.json"
-    if not pkg_path.is_file():
+    banned = {"sequelize", "typeorm", "@prisma/client", "prisma", "drizzle-orm", "knex", "objection", "mongoose"}
+    pkg_files = sorted(
+        p for p in root.rglob("package.json")
+        if "node_modules" not in p.parts and ".git" not in p.parts
+    )
+    if not (root / "apps" / "api" / "package.json").is_file():
         checks.append({"id": "api_package_json", "status": "FAIL", "detail": "Missing apps/api/package.json"})
         return
-    pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    deps = set((pkg.get("dependencies") or {}).keys()) | set((pkg.get("devDependencies") or {}).keys())
-    banned = {"sequelize", "typeorm", "@prisma/client", "prisma", "drizzle-orm", "knex", "objection", "mongoose"}
-    hits = sorted(deps & banned)
-    for h in hits:
-        add_finding(findings, "FAIL", "pkg_banned_orm", "apps/api/package.json", 1, h)
+    total_deps = 0
+    all_hits: list[str] = []
+    for pkg_path in pkg_files:
+        rel = rel_posix(pkg_path, root)
+        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+        deps = set((pkg.get("dependencies") or {}).keys()) | set((pkg.get("devDependencies") or {}).keys())
+        total_deps += len(deps)
+        for h in sorted(deps & banned):
+            all_hits.append(f"{rel}:{h}")
+            add_finding(findings, "FAIL", "pkg_banned_orm", rel, 1, h)
     checks.append({
         "id": "api_package_json",
-        "status": "PASS" if not hits else "FAIL",
-        "detail": f"deps_checked={len(deps)}, banned_hits={hits}",
+        "status": "PASS" if not all_hits else "FAIL",
+        "detail": f"packages_checked={len(pkg_files)}, deps_checked={total_deps}, banned_hits={all_hits}",
     })
 
 
@@ -390,8 +491,11 @@ def run_audit(target_repo: Path) -> dict[str, Any]:
                 js_scanned += 1
                 scan_js_ts(rel, text, findings)
 
-            if rel == "apps/web/index.html" and "'unsafe-inline'" in text:
-                add_finding(findings, "FAIL", "csp_unsafe_inline", rel, 1, "unsafe-inline in index.html")
+            if rel == "apps/web/index.html":
+                if re.search(r"['\"]unsafe-inline['\"]", text, re.IGNORECASE):
+                    add_finding(findings, "FAIL", "csp_unsafe_inline", rel, 1, "unsafe-inline in index.html")
+                if re.search(r"['\"]unsafe-eval['\"]", text, re.IGNORECASE):
+                    add_finding(findings, "FAIL", "csp_unsafe_eval", rel, 1, "unsafe-eval in index.html")
 
             scan_sslmode(rel, text, findings, exemptions)
             scan_secrets(rel, text, findings)

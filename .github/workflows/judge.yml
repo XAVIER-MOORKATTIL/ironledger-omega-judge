@@ -149,19 +149,11 @@ jobs:
             node tests/api_adversarial.mjs --target-url "$TARGET_URL" --allow-mutations > api-adversarial-report.json || rc=1
             echo "=== api_adversarial.mjs ==="
             cat api-adversarial-report.json
+            node tests/trap7_live_parity.mjs --target-url "$TARGET_URL" --target-repo ../target --allow-mutations > trap7-live-parity-report.json || rc=1
+            echo "=== trap7_live_parity.mjs ==="
+            cat trap7-live-parity-report.json
           fi
           exit "$rc"
-
-      - name: Run Live Restart Storm Probe (Trap 8)
-        if: inputs.target_url != ''
-        working-directory: judge
-        env:
-          TARGET_URL: ${{ inputs.target_url }}
-          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
-          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
-        run: |
-          node tests/restart_storm.mjs > restart-storm-report.json
-          cat restart-storm-report.json
 
       - name: Upload judge reports
         if: always()
@@ -248,3 +240,38 @@ jobs:
             judge/playwright-report/
           retention-days: 7
           if-no-files-found: ignore
+
+  judge-restart-storm:
+    needs: [judge-python-and-webhooks, judge-browser]
+    if: inputs.target_url != '' && needs.judge-python-and-webhooks.result == 'success' && needs.judge-browser.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Checkout judge repo
+        uses: actions/checkout@v7
+        with:
+          path: judge
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Run Live Restart Storm Probe (Trap 8)
+        working-directory: judge
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          node tests/restart_storm.mjs > restart-storm-report.json
+          cat restart-storm-report.json
+
+      - name: Upload restart storm report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ironledger-restart-storm-report
+          path: judge/restart-storm-report.json
+          retention-days: 14
+          if-no-files-found: warn

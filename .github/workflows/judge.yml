@@ -107,6 +107,33 @@ jobs:
           node tests/hostile_webhooks.mjs --target-repo ../target > hostile-webhooks-report.json
           cat hostile-webhooks-report.json
 
+      - name: Warm up live target (HTTP)
+        if: inputs.target_url != ''
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+        run: |
+          url="${TARGET_URL%/}"
+          streak=0
+          r_code=""
+          h_code=""
+          for i in $(seq 1 20); do
+            r_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$url/readyz" 2>/dev/null || true)"
+            h_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$url/" 2>/dev/null || true)"
+            echo "warm-up #$i: /readyz=${r_code:-000} /=${h_code:-000}"
+            if [ "${r_code:-000}" = "200" ] && [ "${h_code:-000}" = "200" ]; then
+              streak=$((streak + 1))
+              if [ "$streak" -ge 2 ]; then
+                echo "Target warm (2 consecutive 200s)"
+                exit 0
+              fi
+            else
+              streak=0
+            fi
+            sleep 5
+          done
+          echo "Target failed to stabilize at 200 (last /readyz=${r_code:-000} /=${h_code:-000})"
+          exit 1
+
       - name: Run Live HTTP & Adversarial API Suites
         if: inputs.target_url != ''
         working-directory: judge
@@ -173,6 +200,32 @@ jobs:
             sleep 5
             if [ "$attempt" -eq 2 ]; then exit 1; fi
           done
+
+      - name: Warm up live target (Playwright)
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+        run: |
+          url="${TARGET_URL%/}"
+          streak=0
+          r_code=""
+          h_code=""
+          for i in $(seq 1 20); do
+            r_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$url/readyz" 2>/dev/null || true)"
+            h_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$url/" 2>/dev/null || true)"
+            echo "warm-up #$i: /readyz=${r_code:-000} /=${h_code:-000}"
+            if [ "${r_code:-000}" = "200" ] && [ "${h_code:-000}" = "200" ]; then
+              streak=$((streak + 1))
+              if [ "$streak" -ge 2 ]; then
+                echo "Target warm (2 consecutive 200s)"
+                exit 0
+              fi
+            else
+              streak=0
+            fi
+            sleep 5
+          done
+          echo "Target failed to stabilize at 200 (last /readyz=${r_code:-000} /=${h_code:-000})"
+          exit 1
 
       - name: Run Playwright browser suite
         working-directory: judge

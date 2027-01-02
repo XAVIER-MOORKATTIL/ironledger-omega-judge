@@ -263,6 +263,159 @@ try {
   await new Promise((resolve) => server.close(resolve));
 }
 
+// --- Extra Trap 8 probes: DNS rebinding/pinning, bad-TLS cert rejection, gzip-bomb non-inflation ---
+{
+  const httpsMod = await import('node:https');
+  const zlibMod = await import('node:zlib');
+  const osMod = await import('node:os');
+  const distModUrl = pathToFileURL(distMod).href;
+
+  // 1. DNS rebinding & single-lookup IP pinning (mocked transport, zero real network traffic)
+  const rebindCode = [
+    'import dns from "node:dns/promises";',
+    'import https from "node:https";',
+    'import { EventEmitter } from "node:events";',
+    'const origLookup = dns.lookup;',
+    'let calls = 0;',
+    'let captured = null;',
+    'dns.lookup = async (host) => {',
+    '  calls += 1;',
+    '  if (host === "dual.example.test") {',
+    '    return [{ address: "93.184.216.34", family: 4 }, { address: "127.0.0.1", family: 4 }];',
+    '  }',
+    '  if (host === "rebind.example.test") {',
+    '    return calls === 1',
+    '      ? [{ address: "93.184.216.34", family: 4 }]',
+    '      : [{ address: "127.0.0.1", family: 4 }];',
+    '  }',
+    '  return origLookup(host, { all: true, verbatim: true });',
+    '};',
+    'https.request = (opts, cb) => {',
+    '  captured = {',
+    '    hostname: opts.hostname,',
+    '    servername: opts.servername,',
+    '    rejectUnauthorized: opts.rejectUnauthorized,',
+    '    hostHeader: opts.headers?.Host,',
+    '  };',
+    '  const req = new EventEmitter();',
+    '  req.write = () => {};',
+    '  req.end = () => {',
+    '    const res = new EventEmitter();',
+    '    res.statusCode = 200;',
+    '    queueMicrotask(() => { cb(res); res.emit("data", Buffer.from("ok")); res.emit("end"); });',
+    '  };',
+    '  req.destroy = (err) => { if (err) queueMicrotask(() => req.emit("error", err)); };',
+    '  return req;',
+    '};',
+    'const { sendSignedWebhook } = await import(process.env.DIST_MOD_URL);',
+    'let dualErr = null;',
+    'try { await sendSignedWebhook("https://dual.example.test/hook", "sec", { ok: 1 }); } catch (e) { dualErr = e.message; }',
+    'calls = 0; captured = null;',
+    'const pinnedRes = await sendSignedWebhook("https://rebind.example.test/hook", "sec", { ok: 1 });',
+    'const callsDuringSend = calls;',
+    'const secondLookup = await dns.lookup("rebind.example.test");',
+    'console.log(JSON.stringify({ dualErr, callsDuringSend, captured, pinnedStatus: pinnedRes.status, secondIp: secondLookup[0]?.address }));',
+  ].join('\n');
+
+  try {
+    const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', rebindCode], {
+      env: { ...process.env, NODE_ENV: 'production', ALLOW_LOOPBACK_TEST_WEBHOOKS: '0', DIST_MOD_URL: distModUrl },
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    const r = JSON.parse(stdout.trim().split('\n').pop());
+    const ok = r.dualErr === 'ssrf_blocked_ip'
+      && r.callsDuringSend === 1
+      && r.captured?.hostname === '93.184.216.34'
+      && r.captured?.servername === 'rebind.example.test'
+      && r.captured?.rejectUnauthorized === true
+      && r.pinnedStatus === 200
+      && r.secondIp === '127.0.0.1';
+    checks.push({ id: 'webhook_dns_rebinding_pinned', status: ok ? 'PASS' : 'FAIL', detail: JSON.stringify(r) });
+  } catch (err) {
+    checks.push({ id: 'webhook_dns_rebinding_pinned', status: 'FAIL', detail: String(err.stderr || err) });
+  }
+
+  // 2. Self-signed / bad TLS certificate rejection (rejectUnauthorized stays enforced even in test mode)
+  const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), 'il-tls-'));
+  let tlsServer = null;
+  try {
+    const keyPath = path.join(tmpDir, 'key.pem');
+    const certPath = path.join(tmpDir, 'cert.pem');
+    const winOssl = 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe';
+    const opensslBin = process.platform === 'win32' && fs.existsSync(winOssl) ? winOssl : 'openssl';
+    execFileSync(opensslBin, [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', keyPath, '-out', certPath, '-days', '1',
+      '-subj', '/CN=127.0.0.1',
+      '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost',
+    ], { stdio: 'ignore' });
+    tlsServer = httpsMod.createServer(
+      { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
+      (_req, res) => { res.writeHead(200); res.end('tls-bypass'); },
+    );
+    await new Promise((resolve) => tlsServer.listen(0, '127.0.0.1', resolve));
+    const { port: tlsPort } = tlsServer.address();
+    const tlsCode = [
+      'const { sendSignedWebhook } = await import(process.env.DIST_MOD_URL);',
+      'try {',
+      '  const res = await sendSignedWebhook(process.env.TLS_URL, "sec", { ok: 1 }, { timeoutMs: 4000 });',
+      '  console.log(JSON.stringify({ blocked: false, status: res.status, body: res.body }));',
+      '} catch (e) {',
+      '  console.log(JSON.stringify({ blocked: true, code: e.code || null, message: e.message || String(e) }));',
+      '}',
+    ].join('\n');
+    const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', tlsCode], {
+      env: { ...process.env, NODE_ENV: 'test', ALLOW_LOOPBACK_TEST_WEBHOOKS: '1', DIST_MOD_URL: distModUrl, TLS_URL: `https://127.0.0.1:${tlsPort}/hook` },
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    const r = JSON.parse(stdout.trim().split('\n').pop());
+    const ok = r.blocked === true && /SELF_SIGNED|UNABLE_TO_VERIFY|CERT|self[- ]signed|unable to verify/i.test(`${r.code || ''} ${r.message || ''}`);
+    checks.push({ id: 'webhook_bad_tls_rejected', status: ok ? 'PASS' : 'FAIL', detail: JSON.stringify(r) });
+  } catch (err) {
+    checks.push({ id: 'webhook_bad_tls_rejected', status: 'FAIL', detail: String(err.stderr || err) });
+  } finally {
+    tlsServer?.closeAllConnections?.();
+    if (tlsServer) await new Promise((resolve) => tlsServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. Gzip bomb non-inflation + Accept-Encoding: identity verification
+  const gzPayload = zlibMod.gzipSync(Buffer.alloc(5 * 1024 * 1024, 0x41));
+  let seenAcceptEncoding = null;
+  const gzServer = http.createServer((req, res) => {
+    seenAcceptEncoding = req.headers['accept-encoding'] ?? null;
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', 'Content-Length': gzPayload.length });
+      res.end(gzPayload);
+    });
+  });
+  try {
+    await new Promise((resolve) => gzServer.listen(0, '127.0.0.1', resolve));
+    const { port: gzPort } = gzServer.address();
+    const gzCode = [
+      'const { sendSignedWebhook } = await import(process.env.DIST_MOD_URL);',
+      'const res = await sendSignedWebhook(process.env.GZ_URL, "sec", { ok: 1 }, { timeoutMs: 4000 });',
+      'console.log(JSON.stringify({ status: res.status, bodyLen: res.body.length, inflated: res.body.includes("AAAAAAAA") }));',
+    ].join('\n');
+    const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', gzCode], {
+      env: { ...process.env, NODE_ENV: 'test', ALLOW_LOOPBACK_TEST_WEBHOOKS: '1', DIST_MOD_URL: distModUrl, GZ_URL: `http://127.0.0.1:${gzPort}/gzip-bomb` },
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    const r = JSON.parse(stdout.trim().split('\n').pop());
+    const ok = r.status === 200 && seenAcceptEncoding === 'identity' && r.inflated === false && r.bodyLen <= 65536;
+    checks.push({ id: 'webhook_gzip_bomb_not_inflated', status: ok ? 'PASS' : 'FAIL', detail: JSON.stringify({ ...r, seenAcceptEncoding, gzBytes: gzPayload.length }) });
+  } catch (err) {
+    checks.push({ id: 'webhook_gzip_bomb_not_inflated', status: 'FAIL', detail: String(err.stderr || err) });
+  } finally {
+    gzServer.closeAllConnections?.();
+    await new Promise((resolve) => gzServer.close(resolve));
+  }
+}
+
 const hasFail = checks.some((c) => c.status === 'FAIL');
 console.log(JSON.stringify({ suite: 'hostile_webhooks', status: hasFail ? 'FAIL' : 'PASS', checks }, null, 2));
 process.exit(hasFail ? 1 : 0);

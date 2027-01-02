@@ -411,6 +411,47 @@ def run_trap1(repo: Path, seed: int) -> dict[str, Any]:
                     "detail": f"formula_errors={hit_errs}, d2={rcells.get('D2')}, d3={rcells.get('D3')}, untrusted_safe={b_safe}",
                 })
 
+    # Explicit gate: stale cached <v>, merged header, sci-notation / .0 UTR mix (no 100.00 false positive), ambiguous DD/MM vs MM/DD date
+    import base64 as _b64, io as _io, os as _os, subprocess as _sp, zipfile as _zf
+    _buf = _io.BytesIO()
+    with _zf.ZipFile(_buf, "w", _zf.ZIP_DEFLATED) as _z:
+        _z.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+        _z.writestr("_rels/.rels", '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        _z.writestr("xl/workbook.xml", '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        _z.writestr("xl/_rels/workbook.xml.rels", '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+        _z.writestr("xl/worksheets/sheet1.xml", '''<?xml version="1.0"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Date</t></is></c><c r="B1" t="inlineStr"><is><t>Amount</t></is></c><c r="C1" t="inlineStr"><is><t>Reference</t></is></c><c r="D1" t="inlineStr"><is><t>Description</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>05/06/2026</t></is></c><c r="B2" t="n"><v>100.00</v></c><c r="C2" t="inlineStr"><is><t>1.234567E+18</t></is></c><c r="D2" t="inlineStr"><is><t>SciUTR</t></is></c></row>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>2026-06-25</t></is></c><c r="B3" t="n"><f>100+100</f><v>999999</v></c><c r="C3" t="inlineStr"><is><t>1234567890123456.0</t></is></c><c r="D3" t="inlineStr"><is><t>StaleCache</t></is></c></row>
+  </sheetData>
+  <mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>
+</worksheet>''')
+    _env = dict(_os.environ)
+    _env["PYTHONPATH"] = str(repo / "services" / "py-worker")
+    _payload = json.dumps({"filename": "edge_cases.xlsx", "format": "xlsx", "defaultCurrency": "INR", "contentBase64": _b64.b64encode(_buf.getvalue()).decode("ascii")})
+    _proc = _sp.run([sys.executable, "-m", "ironledger_worker", "--mode", "parse-intake"], input=_payload, text=True, capture_output=True, env=_env, timeout=20)
+    if _proc.returncode != 0:
+        checks.append({"id": "stale_cache_merged_sci_utr_ambiguous_date", "status": "FAIL", "detail": _proc.stderr[:300]})
+    else:
+        _res = json.loads(_proc.stdout)
+        _codes = [w.get("code") for w in _res.get("warnings", [])]
+        _blob = json.dumps(_res)
+        _ok = (
+            "999999" not in _blob
+            and "merged_cells_detected" in _codes
+            and "merged_header_detected" in _codes
+            and "ambiguous_date_quarantined" in _codes
+            and _codes.count("utr_precision_loss") == 2
+            and any(w.get("staleCacheIgnored") is True for w in _res.get("warnings", []))
+        )
+        checks.append({
+            "id": "stale_cache_merged_sci_utr_ambiguous_date",
+            "status": "PASS" if _ok else "FAIL",
+            "detail": f"codes={sorted(set(_codes))}, utr_warns={_codes.count('utr_precision_loss')}, stale_leaked={'999999' in _blob}",
+        })
+
     has_fail = any(c["status"] == "FAIL" for c in checks)
     has_skip = any(c["status"] == "SKIP" for c in checks)
     return {
